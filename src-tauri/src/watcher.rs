@@ -1,8 +1,9 @@
-use notify_debouncer_mini::{new_debouncer_opt, Config, DebouncedEventKind, Debouncer};
+use notify_debouncer_mini::{new_debouncer, DebouncedEventKind, Debouncer};
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tauri::{AppHandle, Emitter, Manager};
 
 /// Which files are watched, and how many of them share each parent directory.
@@ -65,42 +66,40 @@ impl WatchSet {
     }
 }
 
-/// `native` watches each parent directory once no matter how many open tabs
-/// live in it. Watching the directory rather than the file survives atomic
-/// saves (write temp + rename), which is how most editors save.
-///
-/// `poll` takes the files `needs_polling` says the OS will not report on. It
-/// watches each file itself, by content: polling a path survives atomic saves
-/// anyway, and only the open files are read on each tick.
-#[derive(Default)]
-struct Debouncers {
-    native: Option<Debouncer<notify::RecommendedWatcher>>,
-    poll: Option<Debouncer<notify::PollWatcher>>,
-}
+type FsDebouncer = Debouncer<notify::RecommendedWatcher>;
 
-/// The debouncers are created on first use and dropped when the last watched
-/// file goes.
+/// One debouncer for the whole app, created on the first watched file and
+/// dropped when the last one goes, watching each parent directory once no
+/// matter how many open tabs live in it. Watching the directory rather than
+/// the file survives atomic saves (write temp + rename), which is how most
+/// editors save.
 pub struct WatcherState {
-    debouncers: Mutex<Debouncers>,
+    debouncer: Mutex<Option<FsDebouncer>>,
     set: Arc<Mutex<WatchSet>>,
+    /// Wakes the polling thread, which runs while `polled` has files and
+    /// stops when this is dropped.
+    poller: Mutex<Option<mpsc::Sender<()>>>,
+    /// The watched files `needs_polling` picks out. They are kept out of
+    /// `set`, so the debouncer never sees them.
+    polled: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
 impl Default for WatcherState {
     fn default() -> Self {
         Self {
-            debouncers: Mutex::new(Debouncers::default()),
+            debouncer: Mutex::new(None),
             set: Arc::new(Mutex::new(WatchSet::default())),
+            poller: Mutex::new(None),
+            polled: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 }
 
 /// Windows serves WSL files over a share (`\\wsl.localhost\<distro>`, formerly
 /// `\\wsl$`) that accepts a change-notification request and then never
-/// delivers one, so live reload was silently dead for every file opened from
-/// WSL. Those are polled instead.
-#[cfg(windows)]
+/// delivers an event, so those files are polled instead. Always false off
+/// Windows, where a path has no prefix component.
 fn needs_polling(path: &Path) -> bool {
-    use std::path::{Component, Prefix};
     match path.components().next() {
         Some(Component::Prefix(prefix)) => match prefix.kind() {
             Prefix::UNC(server, _) | Prefix::VerbatimUNC(server, _) => {
@@ -112,29 +111,61 @@ fn needs_polling(path: &Path) -> bool {
     }
 }
 
-#[cfg(not(windows))]
-fn needs_polling(_path: &Path) -> bool {
-    false
+const POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// A file's modified time and size, `None` while it cannot be read.
+type Stamp = Option<(SystemTime, u64)>;
+
+/// One polling pass: the files whose stamp differs from the pass before. A
+/// file's first reading is only its baseline. One metadata call per file and
+/// no read, because every call to the WSL share is a round trip to the VM.
+fn poll_once(seen: &mut HashMap<PathBuf, Stamp>, files: &HashSet<PathBuf>) -> Vec<PathBuf> {
+    seen.retain(|path, _| files.contains(path));
+    files
+        .iter()
+        .filter(|path| {
+            let stamp = std::fs::metadata(path)
+                .ok()
+                .and_then(|m| Some((m.modified().ok()?, m.len())));
+            seen.insert(path.to_path_buf(), stamp)
+                .is_some_and(|before| before != stamp)
+        })
+        .cloned()
+        .collect()
 }
 
-/// Content is compared because the poll watcher's modified-time check is in
-/// whole seconds: a second write inside the same second would be missed.
-fn poll_config() -> notify::Config {
-    notify::Config::default()
-        .with_poll_interval(Duration::from_secs(1))
-        .with_compare_contents(true)
-}
-
-fn make_debouncer<T: notify::Watcher>(
-    app: &AppHandle,
-    set: Arc<Mutex<WatchSet>>,
-    notify_config: notify::Config,
-) -> Result<Debouncer<T>, String> {
+/// Start the polling thread. It emits the same `file-changed` event as the
+/// debouncer, rereads at once when the returned sender is sent to (a file was
+/// just added and needs its baseline), and exits when the sender is dropped.
+fn spawn_poller(app: &AppHandle, polled: Arc<Mutex<HashSet<PathBuf>>>) -> mpsc::Sender<()> {
     let app_handle = app.clone();
-    new_debouncer_opt(
-        Config::default()
-            .with_timeout(Duration::from_millis(500))
-            .with_notify_config(notify_config),
+    let (wake, woken) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut seen = HashMap::new();
+        loop {
+            // Copied out so the lock is not held while the share is read.
+            let files = match polled.lock() {
+                Ok(files) => files.clone(),
+                Err(_) => break,
+            };
+            for path in poll_once(&mut seen, &files) {
+                let _ = app_handle.emit(
+                    "file-changed",
+                    serde_json::json!({ "path": path.to_string_lossy() }),
+                );
+            }
+            if woken.recv_timeout(POLL_INTERVAL) == Err(RecvTimeoutError::Disconnected) {
+                break;
+            }
+        }
+    });
+    wake
+}
+
+fn make_debouncer(app: &AppHandle, set: Arc<Mutex<WatchSet>>) -> Result<FsDebouncer, String> {
+    let app_handle = app.clone();
+    new_debouncer(
+        Duration::from_millis(500),
         move |res: Result<Vec<notify_debouncer_mini::DebouncedEvent>, notify::Error>| match res {
             Ok(events) => {
                 for event in events {
@@ -166,76 +197,67 @@ fn make_debouncer<T: notify::Watcher>(
 #[tauri::command]
 pub fn watch_file(app: AppHandle, path: String) -> Result<(), String> {
     let state = app.state::<WatcherState>();
-    let mut debouncers = state.debouncers.lock().map_err(|e| e.to_string())?;
     let file = PathBuf::from(&path);
-    let (already_watched, new_dir) = {
-        let mut set = state.set.lock().map_err(|e| e.to_string())?;
-        (set.watched(&file).is_some(), set.add(file.clone()))
-    };
-    let result = if needs_polling(&file) {
-        if already_watched {
-            Ok(())
-        } else {
-            if debouncers.poll.is_none() {
-                debouncers.poll = Some(make_debouncer(&app, Arc::clone(&state.set), poll_config())?);
-            }
-            debouncers
-                .poll
-                .as_mut()
-                .expect("debouncer was just created")
-                .watcher()
-                .watch(&file, notify::RecursiveMode::NonRecursive)
-                .map_err(|e| format!("Failed to watch file: {}", e))
+    if needs_polling(&file) {
+        let mut poller = state.poller.lock().map_err(|e| e.to_string())?;
+        state.polled.lock().map_err(|e| e.to_string())?.insert(file);
+        let wake = poller.get_or_insert_with(|| spawn_poller(&app, Arc::clone(&state.polled)));
+        let _ = wake.send(());
+        return Ok(());
+    }
+    let mut debouncer = state.debouncer.lock().map_err(|e| e.to_string())?;
+    let new_dir = state
+        .set
+        .lock()
+        .map_err(|e| e.to_string())?
+        .add(file.clone());
+    if let Some(dir) = new_dir {
+        if debouncer.is_none() {
+            *debouncer = Some(make_debouncer(&app, Arc::clone(&state.set))?);
         }
-    } else if let Some(dir) = new_dir {
-        if debouncers.native.is_none() {
-            debouncers.native = Some(make_debouncer(
-                &app,
-                Arc::clone(&state.set),
-                notify::Config::default(),
-            )?);
-        }
-        debouncers
-            .native
+        let result = debouncer
             .as_mut()
             .expect("debouncer was just created")
             .watcher()
             .watch(&dir, notify::RecursiveMode::NonRecursive)
-            .map_err(|e| format!("Failed to watch directory: {}", e))
-    } else {
-        Ok(())
-    };
-    if result.is_err() {
-        // Roll the bookkeeping back so a retry starts clean.
-        if let Ok(mut set) = state.set.lock() {
-            set.remove(&file);
+            .map_err(|e| format!("Failed to watch directory: {}", e));
+        if result.is_err() {
+            // Roll the bookkeeping back so a retry starts clean.
+            if let Ok(mut set) = state.set.lock() {
+                set.remove(&file);
+            }
+            result?;
         }
     }
-    result
+    Ok(())
 }
 
 /// Stop delivering events for `path`; the directory watch goes when its last
-/// file does, and the debouncers (a thread plus OS handles each) go with the
-/// last file.
+/// file does, and the debouncer (a thread plus OS handles) goes with the last
+/// directory.
 #[tauri::command]
 pub fn unwatch_file(app: AppHandle, path: String) -> Result<(), String> {
     let state = app.state::<WatcherState>();
-    let mut debouncers = state.debouncers.lock().map_err(|e| e.to_string())?;
-    let file = Path::new(&path);
+    if needs_polling(Path::new(&path)) {
+        let mut poller = state.poller.lock().map_err(|e| e.to_string())?;
+        let mut polled = state.polled.lock().map_err(|e| e.to_string())?;
+        polled.remove(Path::new(&path));
+        if polled.is_empty() {
+            *poller = None;
+        }
+        return Ok(());
+    }
+    let mut debouncer = state.debouncer.lock().map_err(|e| e.to_string())?;
     let (gone_dir, empty) = {
         let mut set = state.set.lock().map_err(|e| e.to_string())?;
-        let gone = set.remove(file);
+        let gone = set.remove(Path::new(&path));
         (gone, set.is_empty())
     };
-    if needs_polling(file) {
-        if let Some(d) = debouncers.poll.as_mut() {
-            let _ = d.watcher().unwatch(file);
-        }
-    } else if let (Some(dir), Some(d)) = (gone_dir, debouncers.native.as_mut()) {
+    if let (Some(dir), Some(d)) = (gone_dir, debouncer.as_mut()) {
         let _ = d.watcher().unwatch(&dir);
     }
     if empty {
-        *debouncers = Debouncers::default();
+        *debouncer = None;
     }
     Ok(())
 }
@@ -244,9 +266,12 @@ pub fn unwatch_file(app: AppHandle, path: String) -> Result<(), String> {
 #[tauri::command]
 pub fn stop_watching(app: AppHandle) -> Result<(), String> {
     let state = app.state::<WatcherState>();
-    let mut debouncers = state.debouncers.lock().map_err(|e| e.to_string())?;
+    let mut debouncer = state.debouncer.lock().map_err(|e| e.to_string())?;
     state.set.lock().map_err(|e| e.to_string())?.clear();
-    *debouncers = Debouncers::default();
+    *debouncer = None;
+    let mut poller = state.poller.lock().map_err(|e| e.to_string())?;
+    state.polled.lock().map_err(|e| e.to_string())?.clear();
+    *poller = None;
     Ok(())
 }
 
@@ -290,28 +315,6 @@ mod tests {
         assert_eq!(set.remove(Path::new("/docs/a.md")), None);
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn only_wsl_shares_are_polled() {
-        use super::needs_polling;
-        for wsl in [
-            r"\\wsl.localhost\Ubuntu-24.04\home\u\notes\a.md",
-            r"\\WSL.LOCALHOST\Ubuntu\home\u\a.md",
-            r"\\wsl$\Ubuntu\home\u\a.md",
-            r"\\?\UNC\wsl.localhost\Ubuntu\home\u\a.md",
-        ] {
-            assert!(needs_polling(Path::new(wsl)), "{wsl} should be polled");
-        }
-        for native in [
-            r"C:\Users\u\notes\a.md",
-            r"\\?\C:\Users\u\notes\a.md",
-            r"\\fileserver\share\notes\a.md",
-            r"\\wsl.localhost.example\share\a.md",
-        ] {
-            assert!(!needs_polling(Path::new(native)), "{native} should use OS notifications");
-        }
-    }
-
     #[test]
     fn only_watched_files_match_and_the_stored_path_is_returned() {
         let mut set = WatchSet::default();
@@ -321,5 +324,67 @@ mod tests {
         set.clear();
         assert!(set.is_empty());
         assert_eq!(set.watched(Path::new("/docs/a.md")), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_wsl_shares_are_polled() {
+        use super::needs_polling;
+        for wsl in [
+            r"\\wsl.localhost\Ubuntu-24.04\home\u\notes\a.md",
+            r"\\WSL.LOCALHOST\Ubuntu\home\u\a.md",
+            r"\\wsl$\Ubuntu\home\u\a.md",
+            r"\\?\UNC\wsl.localhost\Ubuntu\home\u\a.md",
+            r"\\?\UNC\wsl$\Ubuntu\home\u\a.md",
+        ] {
+            assert!(needs_polling(Path::new(wsl)), "{wsl} should be polled");
+        }
+        for native in [
+            r"C:\Users\u\notes\a.md",
+            r"\\?\C:\Users\u\notes\a.md",
+            r"\\fileserver\share\notes\a.md",
+            r"\\wsl.localhost.example\share\a.md",
+            r"notes\a.md",
+        ] {
+            assert!(!needs_polling(Path::new(native)), "{native} should use OS notifications");
+        }
+    }
+
+    #[test]
+    fn a_poll_reports_only_what_changed_since_the_pass_before() {
+        use super::poll_once;
+        use std::collections::{HashMap, HashSet};
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!("mdhero-poll-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.md"), dir.join("b.md"));
+        fs::write(&a, "one").unwrap();
+        fs::write(&b, "one").unwrap();
+        let mut files = HashSet::from([a.clone(), b.clone()]);
+        let mut seen = HashMap::new();
+
+        assert!(poll_once(&mut seen, &files).is_empty(), "the first reading is the baseline");
+        assert!(poll_once(&mut seen, &files).is_empty(), "nothing changed");
+
+        fs::write(&a, "one, two").unwrap();
+        assert_eq!(poll_once(&mut seen, &files), vec![a.clone()], "b did not change");
+
+        fs::remove_file(&a).unwrap();
+        assert_eq!(poll_once(&mut seen, &files), vec![a.clone()], "a deletion is a change");
+        assert!(poll_once(&mut seen, &files).is_empty(), "a missing file is reported once");
+
+        fs::write(&a, "back").unwrap();
+        assert_eq!(poll_once(&mut seen, &files), vec![a.clone()], "so is its return");
+
+        // An unwatched file is forgotten, so watching it again starts from a
+        // fresh baseline rather than reporting whatever happened meanwhile.
+        files.remove(&a);
+        fs::write(&a, "changed while unwatched").unwrap();
+        assert!(poll_once(&mut seen, &files).is_empty());
+        files.insert(a);
+        assert!(poll_once(&mut seen, &files).is_empty());
+
+        fs::remove_dir_all(&dir).ok();
     }
 }
